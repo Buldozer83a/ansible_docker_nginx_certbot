@@ -1,0 +1,2 @@
+ansible-core>=2.14
+passlib>=1.7.4

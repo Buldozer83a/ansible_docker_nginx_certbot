@@ -1,0 +1,27 @@
+---
+- name: Find managed files
+  ansible.builtin.find:
+    paths:
+      - "{{ nginx_project_dir }}/conf.d"
+      - "{{ nginx_project_dir }}/auth"
+      - "{{ nginx_project_dir }}/robots"
+    patterns: ["*.conf", "*.htpasswd", "*.txt"]
+  register: _nginx_managed_files
+
+- name: Remove files of domains no longer in nginx_domains
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: >-
+    {{ _nginx_managed_files.files
+       | rejectattr('path', 'in', _nginx_keep_files)
+       | list }}
+  loop_control:
+    label: "{{ item.path }}"
+  vars:
+    _nginx_keep_files: >-
+      {{ (nginx_domains | map(attribute='domain') | map('regex_replace', '^(.*)$', nginx_project_dir ~ '/conf.d/\1.conf') | list)
+         + (nginx_auth_domains | map(attribute='domain') | map('regex_replace', '^(.*)$', nginx_project_dir ~ '/auth/\1.htpasswd') | list)
+         + (nginx_domains | map(attribute='domain') | map('regex_replace', '^(.*)$', nginx_project_dir ~ '/robots/\1.txt') | list)
+         + [nginx_project_dir ~ '/conf.d/' ~ nginx_default_conf_name] }}
+  notify: Reload nginx

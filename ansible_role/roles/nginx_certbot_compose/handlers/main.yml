@@ -1,0 +1,14 @@
+---
+- name: Test nginx config
+  ansible.builtin.command:
+    cmd: "{{ nginx_compose_command }} exec -T {{ nginx_service_name }} nginx -t"
+    chdir: "{{ nginx_project_dir }}"
+  changed_when: false
+  listen: Reload nginx
+
+- name: Reload nginx process
+  ansible.builtin.command:
+    cmd: "{{ nginx_compose_command }} exec -T {{ nginx_service_name }} nginx -s reload"
+    chdir: "{{ nginx_project_dir }}"
+  changed_when: true
+  listen: Reload nginx

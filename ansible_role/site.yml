@@ -1,0 +1,52 @@
+---
+- name: Deploy nginx and certbot in docker compose
+  hosts: web_servers
+  become: true
+
+  vars_prompt:
+    - name: devops_password
+      prompt: "Basic auth password for user 'devops' (app.example.com)"
+      private: true
+      confirm: true
+
+  roles:
+    - role: nginx_certbot_compose
+      vars:
+        nginx_project_dir: /opt/nginx-compose
+        certbot_email: "admin@example.com"
+        certbot_staging: true
+        nginx_custom_base_conf: "{{ playbook_dir }}/files/custom-nginx.conf"
+        nginx_custom_default_conf: "{{ playbook_dir }}/files/default-server.conf"
+
+        nginx_domains:
+          - domain: app.example.com
+            aliases:
+              - www.app.example.com
+            ssl: true
+            force_https: true
+            hsts: false
+            robots_disallow_all: false
+            ip_allow:
+              - "10.0.0.0/8"
+              - "192.168.0.0/16"
+            ip_deny: []
+            basic_auth:
+              enabled: true
+              realm: "Restricted Area"
+              users:
+                - username: devops
+                  password: "{{ devops_password }}"
+            locations:
+              - path: "/"
+                root: /var/www/html
+                index: index.html
+              - path: "/health"
+                auth_basic: false
+                ip_deny_others: false
+                return: "200 'OK'"
+                extra_directives:
+                  - "default_type text/plain"
+              - path: "/internal-only"
+                ip_allow:
+                  - "127.0.0.1"
+                root: /var/www/html

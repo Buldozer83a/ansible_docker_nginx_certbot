@@ -1,0 +1,143 @@
+# {{ ansible_managed }}
+{% set d = current_domain %}
+{% set ssl_on = ssl_active | bool %}
+{% set force_https = d.force_https | default(true) | bool %}
+{% set server_names = [d.domain] + (d.aliases | default([])) %}
+{% set has_auth = (d.basic_auth is defined) and (d.basic_auth.enabled | default(false) | bool) %}
+{% set https_suffix = '' if (nginx_public_https_port | int) == 443 else ':' ~ nginx_public_https_port %}
+{% set ipv6 = nginx_listen_ipv6 | default(false) | bool %}
+{% macro acl(obj, indent, is_location) %}
+{% set a = obj.ip_allow | default([]) %}
+{% set n = obj.ip_deny | default([]) %}
+{% set defined_acl = (obj.ip_allow is defined) or (obj.ip_deny is defined) or (obj.ip_deny_others is defined) %}
+{% set deny_others = obj.ip_deny_others | default(a | length > 0) | bool %}
+{% if defined_acl %}
+{% for ip in n %}
+{{ indent }}deny {{ ip }};
+{% endfor %}
+{% for ip in a %}
+{{ indent }}allow {{ ip }};
+{% endfor %}
+{% if deny_others %}
+{{ indent }}deny all;
+{% elif is_location or n | length > 0 %}
+{{ indent }}allow all;
+{% endif %}
+{% endif %}
+{% endmacro %}
+{% macro service_locations() %}
+    location ^~ /.well-known/acme-challenge/ {
+        root {{ nginx_container_certbot_www }};
+        default_type text/plain;
+        auth_basic off;
+        allow all;
+        try_files $uri =404;
+    }
+{% endmacro %}
+
+{% if ssl_on and force_https %}
+server {
+    listen 80;
+{% if ipv6 %}
+    listen [::]:80;
+{% endif %}
+    server_name {{ server_names | join(' ') }};
+
+{{ service_locations() }}
+    location / {
+        return 301 https://$host{{ https_suffix }}$request_uri;
+    }
+}
+
+{% endif %}
+server {
+{% if not ssl_on or not force_https %}
+    listen 80;
+{% if ipv6 %}
+    listen [::]:80;
+{% endif %}
+{% endif %}
+{% if ssl_on %}
+    listen 443 ssl;
+{% if ipv6 %}
+    listen [::]:443 ssl;
+{% endif %}
+    http2 on;
+
+    ssl_certificate     {{ nginx_container_letsencrypt_dir }}/live/{{ d.domain }}/fullchain.pem;
+    ssl_certificate_key {{ nginx_container_letsencrypt_dir }}/live/{{ d.domain }}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:le_nginx_SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+{% if d.hsts | default(false) | bool %}
+    add_header Strict-Transport-Security "max-age={{ d.hsts_max_age | default(31536000) }}{{ '; includeSubDomains' if d.hsts_include_subdomains | default(false) | bool else '' }}" always;
+{% endif %}
+{% endif %}
+
+    server_name {{ server_names | join(' ') }};
+
+{% if not (ssl_on and force_https) %}
+{{ service_locations() }}
+{% endif %}
+    location = /robots.txt {
+        alias {{ nginx_container_robots_dir }}/{{ d.domain }}.txt;
+        default_type text/plain;
+        auth_basic off;
+        allow all;
+    }
+
+{{ acl(d, '    ', false) -}}
+{% if has_auth %}
+    auth_basic "{{ d.basic_auth.realm | default('Authentication Required') }}";
+    auth_basic_user_file {{ nginx_container_auth_dir }}/{{ d.domain }}.htpasswd;
+{% endif %}
+{% for directive in (d.extra_directives | default([])) %}
+    {{ directive }};
+{% endfor %}
+
+{% for loc in (d.locations | default([])) %}
+{% set loc_auth_off = (loc.auth_basic is defined) and (loc.auth_basic is sameas false or (loc.auth_basic | string | lower) in ['off', 'false', 'no']) %}
+    location {{ loc.path }} {
+{% if has_auth and loc_auth_off %}
+        auth_basic off;
+{% endif %}
+{{ acl(loc, '        ', true) -}}
+{% if loc.root | default('') %}
+        root {{ loc.root }};
+{% endif %}
+{% if loc.alias | default('') %}
+        alias {{ loc.alias }};
+{% endif %}
+{% if loc.index | default('') %}
+        index {{ loc.index }};
+{% endif %}
+{% if loc.try_files | default('') %}
+        try_files {{ loc.try_files }};
+{% endif %}
+{% if loc.proxy_pass | default('') %}
+        proxy_pass {{ loc.proxy_pass }};
+{% if loc.proxy_headers | default(true) | bool %}
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+{% endif %}
+{% if loc.websocket | default(false) | bool %}
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
+{% endif %}
+{% endif %}
+{% for directive in (loc.extra_directives | default([])) %}
+        {{ directive }};
+{% endfor %}
+{% if loc.return | default('') %}
+        return {{ loc.return }};
+{% endif %}
+    }
+
+{% endfor %}
+}

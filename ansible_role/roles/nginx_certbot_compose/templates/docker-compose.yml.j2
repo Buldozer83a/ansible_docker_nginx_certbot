@@ -1,0 +1,43 @@
+# {{ ansible_managed }}
+{% set z = (',' ~ nginx_volume_selinux_label) if nginx_volume_selinux_label | length > 0 else '' %}
+{% set zrw = (':' ~ nginx_volume_selinux_label) if nginx_volume_selinux_label | length > 0 else '' %}
+services:
+  {{ nginx_service_name }}:
+    image: {{ nginx_image }}
+    container_name: {{ nginx_container_name }}
+    restart: unless-stopped
+    ports:
+      - "{{ nginx_http_port }}:80"
+      - "{{ nginx_https_port }}:443"
+    command:
+      - /bin/sh
+      - -c
+      - "while :; do sleep {{ nginx_reload_interval }} & wait $${!}; nginx -s reload; done & exec nginx -g 'daemon off;'"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro{{ z }}
+      - ./conf.d:{{ nginx_container_conf_dir }}:ro{{ z }}
+      - ./auth:{{ nginx_container_auth_dir }}:ro{{ z }}
+      - ./robots:{{ nginx_container_robots_dir }}:ro{{ z }}
+      - ./www:/var/www/html:ro{{ z }}
+      - ./certbot/conf:{{ nginx_container_letsencrypt_dir }}:ro{{ z }}
+      - ./certbot/www:{{ nginx_container_certbot_www }}:ro{{ z }}
+    networks:
+      - {{ nginx_docker_network }}
+
+  {{ certbot_service_name }}:
+    image: {{ certbot_image }}
+    container_name: {{ certbot_container_name }}
+    restart: unless-stopped
+    volumes:
+      - ./certbot/conf:{{ nginx_container_letsencrypt_dir }}{{ zrw }}
+      - ./certbot/www:{{ nginx_container_certbot_www }}{{ zrw }}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - "trap exit TERM; while :; do certbot renew --webroot -w {{ nginx_container_certbot_www }} --quiet; sleep {{ certbot_renew_interval }} & wait $${!}; done"
+    networks:
+      - {{ nginx_docker_network }}
+
+networks:
+  {{ nginx_docker_network }}:
+    driver: bridge

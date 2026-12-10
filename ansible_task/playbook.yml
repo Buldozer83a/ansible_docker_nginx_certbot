@@ -1,0 +1,404 @@
+---
+- name: Deploy nginx and certbot in docker compose
+  hosts: web_servers
+  become: true
+
+  vars_prompt:
+    - name: devops_password
+      prompt: "Basic auth password for user 'devops' (app.example.com)"
+      private: true
+      confirm: true
+
+  vars_files:
+    - vars/main.yml
+
+  vars:
+    nginx_container_conf_dir: /etc/nginx/conf.d
+    nginx_container_auth_dir: /etc/nginx/auth
+    nginx_container_robots_dir: /etc/nginx/robots
+    nginx_container_certbot_www: /var/www/certbot
+    nginx_container_letsencrypt_dir: /etc/letsencrypt
+
+    nginx_service_name: nginx
+    certbot_service_name: certbot
+
+    certbot_le_prod_server: "https://acme-v02.api.letsencrypt.org/directory"
+    certbot_le_staging_server: "https://acme-staging-v02.api.letsencrypt.org/directory"
+
+    certbot_effective_server: >-
+      {{ certbot_server if certbot_server | length > 0
+         else (certbot_le_staging_server if certbot_staging | bool else certbot_le_prod_server) }}
+
+    nginx_default_conf_name: 00-default.conf
+
+  handlers:
+    - name: Test nginx config
+      ansible.builtin.command:
+        cmd: "{{ nginx_compose_command }} exec -T {{ nginx_service_name }} nginx -t"
+        chdir: "{{ nginx_project_dir }}"
+      changed_when: false
+      listen: Reload nginx
+
+    - name: Reload nginx process
+      ansible.builtin.command:
+        cmd: "{{ nginx_compose_command }} exec -T {{ nginx_service_name }} nginx -s reload"
+        chdir: "{{ nginx_project_dir }}"
+      changed_when: true
+      listen: Reload nginx
+
+  tasks:
+    - name: Compute domain groups
+      ansible.builtin.set_fact:
+        nginx_ssl_domains: "{{ nginx_domains | rejectattr('ssl', 'defined') | list + nginx_domains | selectattr('ssl', 'defined') | selectattr('ssl') | list }}"
+        nginx_auth_domains: >-
+          {{ nginx_domains | selectattr('basic_auth', 'defined')
+             | selectattr('basic_auth.enabled', 'defined') | selectattr('basic_auth.enabled') | list }}
+
+    - name: Validate nginx_domains structure
+      ansible.builtin.assert:
+        that:
+          - item.domain is defined
+          - item.domain is string
+          - item.domain | length > 0
+          - (item.aliases | default([])) is sequence
+          - (item.locations | default([])) is sequence
+          - (item.locations | default([])) | selectattr('path', 'undefined') | list | length == 0
+          - >-
+            not (item.basic_auth.enabled | default(false) | bool)
+            or (item.basic_auth.users | default([]) | length > 0)
+        fail_msg: >-
+          Invalid domain definition '{{ item.domain | default('<no domain>') }}':
+          domain must be a non-empty string; aliases and locations must be lists;
+          every location needs a path; basic_auth.enabled requires a non-empty users list.
+        quiet: true
+      loop: "{{ nginx_domains }}"
+      loop_control:
+        label: "{{ item.domain | default('<no domain>') }}"
+
+    - name: Validate domain names are unique
+      ansible.builtin.assert:
+        that:
+          - (nginx_domains | map(attribute='domain') | list | length) == (nginx_domains | map(attribute='domain') | unique | list | length)
+        fail_msg: "nginx_domains contains duplicate domain names"
+        quiet: true
+
+    - name: Validate certbot email for SSL domains
+      ansible.builtin.assert:
+        that:
+          - certbot_email | length > 0
+        fail_msg: "certbot_email is required when at least one domain has ssl enabled"
+        quiet: true
+      when: nginx_ssl_domains | length > 0
+
+    - name: Check that compose is available on the target host
+      ansible.builtin.command:
+        argv: "{{ nginx_compose_command.split() + ['version'] }}"
+      register: _nginx_compose_version
+      changed_when: false
+      failed_when: false
+      when: nginx_check_compose | bool
+
+    - name: Fail if compose is not available
+      ansible.builtin.fail:
+        msg: >-
+          '{{ nginx_compose_command }}' is not available on {{ inventory_hostname }}
+          (rc={{ _nginx_compose_version.rc | default('n/a') }}): {{ _nginx_compose_version.stderr | default(_nginx_compose_version.msg | default('')) }}.
+          Install Docker Engine with the compose plugin or set nginx_compose_command.
+      when:
+        - nginx_check_compose | bool
+        - _nginx_compose_version.rc | default(1) != 0
+
+    - name: Create project directories
+      ansible.builtin.file:
+        path: "{{ nginx_project_dir }}/{{ item }}"
+        state: directory
+        mode: "0755"
+        setype: "{{ nginx_selinux_setype if nginx_selinux_setype | length > 0 else omit }}"
+      loop:
+        - ""
+        - conf.d
+        - auth
+        - robots
+        - www
+        - certbot/conf
+        - certbot/www
+
+    - name: Deploy custom base nginx.conf
+      ansible.builtin.copy:
+        src: "{{ nginx_custom_base_conf }}"
+        remote_src: "{{ nginx_custom_base_conf_remote | bool }}"
+        dest: "{{ nginx_project_dir }}/nginx.conf"
+        mode: "0644"
+        setype: "{{ nginx_selinux_setype if nginx_selinux_setype | length > 0 else omit }}"
+      when: nginx_custom_base_conf | length > 0
+      notify: Reload nginx
+
+    - name: Render default base nginx.conf
+      ansible.builtin.template:
+        src: nginx.conf.j2
+        dest: "{{ nginx_project_dir }}/nginx.conf"
+        mode: "0644"
+        setype: "{{ nginx_selinux_setype if nginx_selinux_setype | length > 0 else omit }}"
+      when: nginx_custom_base_conf | length == 0
+      notify: Reload nginx
+
+    - name: Render docker-compose.yml
+      ansible.builtin.template:
+        src: docker-compose.yml.j2
+        dest: "{{ nginx_project_dir }}/docker-compose.yml"
+        mode: "0644"
+        setype: "{{ nginx_selinux_setype if nginx_selinux_setype | length > 0 else omit }}"
+      register: _nginx_compose_file
+
+    - name: Deploy custom default server config
+      ansible.builtin.copy:
+        src: "{{ nginx_custom_default_conf }}"
+        remote_src: "{{ nginx_custom_default_conf_remote | bool }}"
+        dest: "{{ nginx_project_dir }}/conf.d/{{ nginx_default_conf_name }}"
+        mode: "0644"
+        setype: "{{ nginx_selinux_setype if nginx_selinux_setype | length > 0 else omit }}"
+      when:
+        - nginx_default_server_enabled | bool
+        - nginx_custom_default_conf | length > 0
+      notify: Reload nginx
+
+    - name: Render default (catch-all) server
+      ansible.builtin.template:
+        src: default-server.conf.j2
+        dest: "{{ nginx_project_dir }}/conf.d/{{ nginx_default_conf_name }}"
+        mode: "0644"
+        setype: "{{ nginx_selinux_setype if nginx_selinux_setype | length > 0 else omit }}"
+      when:
+        - nginx_default_server_enabled | bool
+        - nginx_custom_default_conf | length == 0
+      notify: Reload nginx
+
+    - name: Remove default (catch-all) server
+      ansible.builtin.file:
+        path: "{{ nginx_project_dir }}/conf.d/{{ nginx_default_conf_name }}"
+        state: absent
+      when: not (nginx_default_server_enabled | bool)
+      notify: Reload nginx
+
+    - name: Render htpasswd files for domains with basic auth
+      ansible.builtin.template:
+        src: htpasswd.j2
+        dest: "{{ nginx_project_dir }}/auth/{{ item.domain }}.htpasswd"
+        mode: "{{ nginx_auth_file_mode }}"
+        setype: "{{ nginx_selinux_setype if nginx_selinux_setype | length > 0 else omit }}"
+        group: "{{ nginx_auth_file_group if nginx_auth_file_group | string | length > 0 else omit }}"
+      vars:
+        current_domain: "{{ item }}"
+      loop: "{{ nginx_auth_domains }}"
+      loop_control:
+        label: "{{ item.domain }}"
+      diff: false
+      no_log: true
+      notify: Reload nginx
+
+    - name: Render robots.txt per domain
+      ansible.builtin.template:
+        src: robots.txt.j2
+        dest: "{{ nginx_project_dir }}/robots/{{ item.domain }}.txt"
+        mode: "0644"
+        setype: "{{ nginx_selinux_setype if nginx_selinux_setype | length > 0 else omit }}"
+      vars:
+        current_domain: "{{ item }}"
+      loop: "{{ nginx_domains }}"
+      loop_control:
+        label: "{{ item.domain }}"
+
+    - name: Warn about locations where return bypasses auth / IP ACL
+      ansible.builtin.debug:
+        msg: >-
+          WARNING {{ item.0.domain }} location {{ item.1.path }} uses 'return':
+          nginx executes it before basic auth and allow/deny, so access restrictions do not apply to this location.
+      loop: "{{ nginx_domains | subelements('locations', skip_missing=True) }}"
+      loop_control:
+        label: "{{ item.0.domain }} {{ item.1.path }}"
+      when:
+        - item.1.return | default('') | length > 0
+        - >-
+          ((item.0.basic_auth.enabled | default(false) | bool) and not (item.1.auth_basic is defined and (item.1.auth_basic | string | lower) in ['false', 'off', 'no']))
+          or (item.0.ip_allow | default([]) | length > 0 and item.1.ip_deny_others | default(true) | bool)
+          or (item.1.ip_allow | default([]) | length > 0)
+
+    - name: Check which certificates exist (before certbot)
+      ansible.builtin.stat:
+        path: "{{ nginx_project_dir }}/certbot/conf/live/{{ item.domain }}/fullchain.pem"
+      loop: "{{ nginx_ssl_domains }}"
+      loop_control:
+        label: "{{ item.domain }}"
+      register: _nginx_cert_stat
+
+    - name: Remember certificate state (before certbot)
+      ansible.builtin.set_fact:
+        _nginx_cert_ready: >-
+          {{ dict(_nginx_cert_stat.results | map(attribute='item.domain')
+                  | zip(_nginx_cert_stat.results | map(attribute='stat.exists'))) }}
+
+    - name: Render vhost configs (before certbot)
+      ansible.builtin.template:
+        src: vhost.conf.j2
+        dest: "{{ nginx_project_dir }}/conf.d/{{ item.domain }}.conf"
+        mode: "0644"
+        setype: "{{ nginx_selinux_setype if nginx_selinux_setype | length > 0 else omit }}"
+      vars:
+        current_domain: "{{ item }}"
+        ssl_active: "{{ (item.ssl | default(true) | bool) and (_nginx_cert_ready[item.domain] | default(false)) }}"
+      loop: "{{ nginx_domains }}"
+      loop_control:
+        label: "{{ item.domain }} ({{ 'https' if ((item.ssl | default(true) | bool) and (_nginx_cert_ready[item.domain] | default(false))) else 'http' }})"
+      notify: Reload nginx
+
+    - name: Remove configs of domains no longer managed
+      when: nginx_remove_stale_domains | bool
+      block:
+        - name: Find managed files
+          ansible.builtin.find:
+            paths:
+              - "{{ nginx_project_dir }}/conf.d"
+              - "{{ nginx_project_dir }}/auth"
+              - "{{ nginx_project_dir }}/robots"
+            patterns: ["*.conf", "*.htpasswd", "*.txt"]
+          register: _nginx_managed_files
+
+        - name: Remove files of domains no longer in nginx_domains
+          ansible.builtin.file:
+            path: "{{ item.path }}"
+            state: absent
+          loop: >-
+            {{ _nginx_managed_files.files
+               | rejectattr('path', 'in', _nginx_keep_files)
+               | list }}
+          loop_control:
+            label: "{{ item.path }}"
+          vars:
+            _nginx_keep_files: >-
+              {{ (nginx_domains | map(attribute='domain') | map('regex_replace', '^(.*)$', nginx_project_dir ~ '/conf.d/\1.conf') | list)
+                 + (nginx_auth_domains | map(attribute='domain') | map('regex_replace', '^(.*)$', nginx_project_dir ~ '/auth/\1.htpasswd') | list)
+                 + (nginx_domains | map(attribute='domain') | map('regex_replace', '^(.*)$', nginx_project_dir ~ '/robots/\1.txt') | list)
+                 + [nginx_project_dir ~ '/conf.d/' ~ nginx_default_conf_name] }}
+          notify: Reload nginx
+
+    - name: Start / update compose stack
+      ansible.builtin.command:
+        argv: "{{ nginx_compose_command.split() + ['up', '-d'] }}"
+        chdir: "{{ nginx_project_dir }}"
+      changed_when: _nginx_compose_file.changed
+
+    - name: Apply nginx config before certbot
+      ansible.builtin.meta: flush_handlers
+
+    - name: Issue certificates
+      when: nginx_ssl_domains | length > 0
+      block:
+        - name: Check existing certbot renewal configs
+          ansible.builtin.stat:
+            path: "{{ nginx_project_dir }}/certbot/conf/renewal/{{ item.domain }}.conf"
+          loop: "{{ nginx_ssl_domains }}"
+          loop_control:
+            label: "{{ item.domain }}"
+          register: _nginx_renewal_stat
+
+        - name: Read existing certbot renewal configs
+          ansible.builtin.slurp:
+            src: "{{ item.stat.path }}"
+          loop: "{{ _nginx_renewal_stat.results | selectattr('stat.exists') | list }}"
+          loop_control:
+            label: "{{ item.item.domain }}"
+          register: _nginx_renewal_slurp
+
+        - name: Detect ACME server of existing certificates
+          ansible.builtin.set_fact:
+            _nginx_cert_server: >-
+              {{ _nginx_cert_server | default({}) | combine({
+                   item.item.item.domain:
+                     (item.content | b64decode | regex_search('(?m)^server\s*=\s*(\S+)', '\1') | default([''], true) | first)
+                 }) }}
+          loop: "{{ _nginx_renewal_slurp.results }}"
+          loop_control:
+            label: "{{ item.item.item.domain }}"
+
+        - name: Obtain / update Let's Encrypt certificates (webroot)
+          ansible.builtin.command:
+            argv: >-
+              {{ nginx_compose_command.split()
+                 + ['run', '--rm', '--entrypoint', 'certbot', certbot_service_name,
+                    'certonly', '--webroot', '-w', nginx_container_certbot_www,
+                    '--cert-name', item.domain,
+                    '-d', item.domain]
+                 + (['-d'] | product(item.aliases | default([])) | map('list') | flatten)
+                 + ['--email', certbot_email, '--agree-tos', '--no-eff-email', '--non-interactive',
+                    '--keep-until-expiring', '--expand',
+                    '--server', certbot_effective_server]
+                 + (['--force-renewal'] if (_nginx_cert_server | default({}))[item.domain] | default(certbot_effective_server) != certbot_effective_server else [])
+                 + certbot_extra_args }}
+            chdir: "{{ nginx_project_dir }}"
+          loop: "{{ nginx_ssl_domains }}"
+          loop_control:
+            label: "{{ item.domain }}"
+          register: _nginx_certbot
+          failed_when: false
+          changed_when:
+            - _nginx_certbot.rc == 0
+            - "'Successfully received certificate' in (_nginx_certbot.stdout ~ _nginx_certbot.stderr)"
+          notify: Reload nginx
+
+        - name: Collect domains where certbot failed
+          ansible.builtin.set_fact:
+            _nginx_certbot_failed: >-
+              {{ _nginx_certbot.results | rejectattr('rc', 'equalto', 0) | map(attribute='item.domain') | list }}
+
+        - name: Show certbot errors
+          ansible.builtin.debug:
+            msg: "{{ [item.item.domain ~ ':'] + (_lines | reject('search', 'not a TTY|InsecureRequestWarning|warnings.warn') | reject('match', '^\\s*$') | list)[-15:] }}"
+          vars:
+            _lines: "{{ ((item.stdout | default('')) ~ '\n' ~ (item.stderr | default(''))).splitlines() }}"
+          loop: "{{ _nginx_certbot.results | rejectattr('rc', 'equalto', 0) | list }}"
+          loop_control:
+            label: "{{ item.item.domain }}"
+
+    - name: Render vhosts after certificate issuance
+      when: nginx_ssl_domains | length > 0
+      block:
+        - name: Check which certificates exist (after certbot)
+          ansible.builtin.stat:
+            path: "{{ nginx_project_dir }}/certbot/conf/live/{{ item.domain }}/fullchain.pem"
+          loop: "{{ nginx_ssl_domains }}"
+          loop_control:
+            label: "{{ item.domain }}"
+          register: _nginx_cert_stat
+
+        - name: Remember certificate state (after certbot)
+          ansible.builtin.set_fact:
+            _nginx_cert_ready: >-
+              {{ dict(_nginx_cert_stat.results | map(attribute='item.domain')
+                      | zip(_nginx_cert_stat.results | map(attribute='stat.exists'))) }}
+
+        - name: Render vhost configs (after certbot)
+          ansible.builtin.template:
+            src: vhost.conf.j2
+            dest: "{{ nginx_project_dir }}/conf.d/{{ item.domain }}.conf"
+            mode: "0644"
+            setype: "{{ nginx_selinux_setype if nginx_selinux_setype | length > 0 else omit }}"
+          vars:
+            current_domain: "{{ item }}"
+            ssl_active: "{{ (item.ssl | default(true) | bool) and (_nginx_cert_ready[item.domain] | default(false)) }}"
+          loop: "{{ nginx_domains }}"
+          loop_control:
+            label: "{{ item.domain }} ({{ 'https' if ((item.ssl | default(true) | bool) and (_nginx_cert_ready[item.domain] | default(false))) else 'http' }})"
+          notify: Reload nginx
+
+    - name: Apply nginx config after certbot
+      ansible.builtin.meta: flush_handlers
+
+    - name: Fail if some certificates were not issued
+      ansible.builtin.fail:
+        msg: >-
+          Certificate was not issued for: {{ _nginx_certbot_failed | join(', ') }}.
+          These domains were left on HTTP, all other domains were applied.
+          Check DNS (A/AAAA records point to this host), inbound access to port 80 and Let's Encrypt rate limits.
+      when:
+        - certbot_fail_on_error | bool
+        - _nginx_certbot_failed | default([]) | length > 0

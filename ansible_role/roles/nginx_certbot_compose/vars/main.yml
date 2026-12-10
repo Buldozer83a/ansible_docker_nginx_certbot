@@ -1,0 +1,18 @@
+---
+nginx_container_conf_dir: /etc/nginx/conf.d
+nginx_container_auth_dir: /etc/nginx/auth
+nginx_container_robots_dir: /etc/nginx/robots
+nginx_container_certbot_www: /var/www/certbot
+nginx_container_letsencrypt_dir: /etc/letsencrypt
+
+nginx_service_name: nginx
+certbot_service_name: certbot
+
+certbot_le_prod_server: "https://acme-v02.api.letsencrypt.org/directory"
+certbot_le_staging_server: "https://acme-staging-v02.api.letsencrypt.org/directory"
+
+certbot_effective_server: >-
+  {{ certbot_server if certbot_server | length > 0
+     else (certbot_le_staging_server if certbot_staging | bool else certbot_le_prod_server) }}
+
+nginx_default_conf_name: 00-default.conf

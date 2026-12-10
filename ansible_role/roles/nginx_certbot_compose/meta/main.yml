@@ -1,0 +1,14 @@
+---
+galaxy_info:
+  role_name: nginx_certbot_compose
+  description: Nginx + Let's Encrypt certbot in docker compose, per-domain vhosts
+  min_ansible_version: "2.14"
+  license: MIT
+  platforms:
+    - name: EL
+      versions: ["8", "9"]
+    - name: Ubuntu
+      versions: [jammy, noble]
+    - name: Debian
+      versions: [bookworm]
+dependencies: []

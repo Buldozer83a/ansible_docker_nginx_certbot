@@ -1,0 +1,54 @@
+---
+- name: Validate nginx_domains structure
+  ansible.builtin.assert:
+    that:
+      - item.domain is defined
+      - item.domain is string
+      - item.domain | length > 0
+      - (item.aliases | default([])) is sequence
+      - (item.locations | default([])) is sequence
+      - (item.locations | default([])) | selectattr('path', 'undefined') | list | length == 0
+      - >-
+        not (item.basic_auth.enabled | default(false) | bool)
+        or (item.basic_auth.users | default([]) | length > 0)
+    fail_msg: >-
+      Invalid domain definition '{{ item.domain | default('<no domain>') }}':
+      domain must be a non-empty string; aliases and locations must be lists;
+      every location needs a path; basic_auth.enabled requires a non-empty users list.
+    quiet: true
+  loop: "{{ nginx_domains }}"
+  loop_control:
+    label: "{{ item.domain | default('<no domain>') }}"
+
+- name: Validate domain names are unique
+  ansible.builtin.assert:
+    that:
+      - (nginx_domains | map(attribute='domain') | list | length) == (nginx_domains | map(attribute='domain') | unique | list | length)
+    fail_msg: "nginx_domains contains duplicate domain names"
+    quiet: true
+
+- name: Validate certbot email for SSL domains
+  ansible.builtin.assert:
+    that:
+      - certbot_email | length > 0
+    fail_msg: "certbot_email is required when at least one domain has ssl enabled"
+    quiet: true
+  when: nginx_ssl_domains | length > 0
+
+- name: Check that compose is available on the target host
+  ansible.builtin.command:
+    argv: "{{ nginx_compose_command.split() + ['version'] }}"
+  register: _nginx_compose_version
+  changed_when: false
+  failed_when: false
+  when: nginx_check_compose | bool
+
+- name: Fail if compose is not available
+  ansible.builtin.fail:
+    msg: >-
+      '{{ nginx_compose_command }}' is not available on {{ inventory_hostname }}
+      (rc={{ _nginx_compose_version.rc | default('n/a') }}): {{ _nginx_compose_version.stderr | default(_nginx_compose_version.msg | default('')) }}.
+      Install Docker Engine with the compose plugin or set nginx_compose_command.
+  when:
+    - nginx_check_compose | bool
+    - _nginx_compose_version.rc | default(1) != 0

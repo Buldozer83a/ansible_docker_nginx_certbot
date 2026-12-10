@@ -1,0 +1,9 @@
+{% if current_domain.robots_txt is defined %}
+{{ current_domain.robots_txt | trim }}
+{% elif current_domain.robots_disallow_all | default(false) | bool %}
+User-agent: *
+Disallow: /
+{% else %}
+User-agent: *
+Allow: /
+{% endif %}

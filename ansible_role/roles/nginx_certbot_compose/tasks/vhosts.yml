@@ -1,0 +1,28 @@
+---
+- name: Check which certificates exist ({{ _nginx_vhost_stage }})
+  ansible.builtin.stat:
+    path: "{{ nginx_project_dir }}/certbot/conf/live/{{ item.domain }}/fullchain.pem"
+  loop: "{{ nginx_ssl_domains }}"
+  loop_control:
+    label: "{{ item.domain }}"
+  register: _nginx_cert_stat
+
+- name: Remember certificate state ({{ _nginx_vhost_stage }})
+  ansible.builtin.set_fact:
+    _nginx_cert_ready: >-
+      {{ dict(_nginx_cert_stat.results | map(attribute='item.domain')
+              | zip(_nginx_cert_stat.results | map(attribute='stat.exists'))) }}
+
+- name: Render vhost configs ({{ _nginx_vhost_stage }})
+  ansible.builtin.template:
+    src: vhost.conf.j2
+    dest: "{{ nginx_project_dir }}/conf.d/{{ item.domain }}.conf"
+    mode: "0644"
+    setype: "{{ nginx_selinux_setype if nginx_selinux_setype | length > 0 else omit }}"
+  vars:
+    current_domain: "{{ item }}"
+    ssl_active: "{{ (item.ssl | default(true) | bool) and (_nginx_cert_ready[item.domain] | default(false)) }}"
+  loop: "{{ nginx_domains }}"
+  loop_control:
+    label: "{{ item.domain }} ({{ 'https' if ((item.ssl | default(true) | bool) and (_nginx_cert_ready[item.domain] | default(false))) else 'http' }})"
+  notify: Reload nginx

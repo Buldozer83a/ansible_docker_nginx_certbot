@@ -1,0 +1,66 @@
+---
+- name: Check existing certbot renewal configs
+  ansible.builtin.stat:
+    path: "{{ nginx_project_dir }}/certbot/conf/renewal/{{ item.domain }}.conf"
+  loop: "{{ nginx_ssl_domains }}"
+  loop_control:
+    label: "{{ item.domain }}"
+  register: _nginx_renewal_stat
+
+- name: Read existing certbot renewal configs
+  ansible.builtin.slurp:
+    src: "{{ item.stat.path }}"
+  loop: "{{ _nginx_renewal_stat.results | selectattr('stat.exists') | list }}"
+  loop_control:
+    label: "{{ item.item.domain }}"
+  register: _nginx_renewal_slurp
+
+- name: Detect ACME server of existing certificates
+  ansible.builtin.set_fact:
+    _nginx_cert_server: >-
+      {{ _nginx_cert_server | default({}) | combine({
+           item.item.item.domain:
+             (item.content | b64decode | regex_search('(?m)^server\s*=\s*(\S+)', '\1') | default([''], true) | first)
+         }) }}
+  loop: "{{ _nginx_renewal_slurp.results }}"
+  loop_control:
+    label: "{{ item.item.item.domain }}"
+
+- name: Obtain / update Let's Encrypt certificates (webroot)
+  ansible.builtin.command:
+    argv: >-
+      {{ nginx_compose_command.split()
+         + ['run', '--rm', '--entrypoint', 'certbot', certbot_service_name,
+            'certonly', '--webroot', '-w', nginx_container_certbot_www,
+            '--cert-name', item.domain,
+            '-d', item.domain]
+         + (['-d'] | product(item.aliases | default([])) | map('list') | flatten)
+         + ['--email', certbot_email, '--agree-tos', '--no-eff-email', '--non-interactive',
+            '--keep-until-expiring', '--expand',
+            '--server', certbot_effective_server]
+         + (['--force-renewal'] if (_nginx_cert_server | default({}))[item.domain] | default(certbot_effective_server) != certbot_effective_server else [])
+         + certbot_extra_args }}
+    chdir: "{{ nginx_project_dir }}"
+  loop: "{{ nginx_ssl_domains }}"
+  loop_control:
+    label: "{{ item.domain }}"
+  register: _nginx_certbot
+  failed_when: false
+  changed_when:
+    - _nginx_certbot.rc == 0
+    - "'Successfully received certificate' in (_nginx_certbot.stdout ~ _nginx_certbot.stderr)"
+  notify: Reload nginx
+
+- name: Collect domains where certbot failed
+  ansible.builtin.set_fact:
+    _nginx_certbot_failed: >-
+      {{ _nginx_certbot.results | rejectattr('rc', 'equalto', 0) | map(attribute='item.domain') | list }}
+
+- name: Show certbot errors
+  ansible.builtin.debug:
+    msg: "{{ [item.item.domain ~ ':'] + (_lines | reject('search', 'not a TTY|InsecureRequestWarning|warnings.warn') | reject('match', '^\\s*$') | list)[-15:] }}"
+  vars:
+    _lines: "{{ ((item.stdout | default('')) ~ '\n' ~ (item.stderr | default(''))).splitlines() }}"
+  loop: "{{ _nginx_certbot.results | rejectattr('rc', 'equalto', 0) | list }}"
+  loop_control:
+    label: "{{ item.item.domain }}"

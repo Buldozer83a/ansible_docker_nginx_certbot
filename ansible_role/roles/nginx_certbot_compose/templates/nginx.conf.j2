@@ -1,0 +1,35 @@
+# {{ ansible_managed }}
+user  nginx;
+worker_processes  {{ nginx_base_settings.worker_processes | default('auto') }};
+
+error_log  /var/log/nginx/error.log warn;
+pid        /var/run/nginx.pid;
+
+events {
+    worker_connections  {{ nginx_base_settings.worker_connections | default(1024) }};
+}
+
+http {
+    include       /etc/nginx/mime.types;
+    default_type  application/octet-stream;
+
+    log_format  main  '$remote_addr - $remote_user [$time_local] "$request" '
+                      '$status $body_bytes_sent "$http_referer" '
+                      '"$http_user_agent" "$http_x_forwarded_for" host=$host';
+    access_log  /var/log/nginx/access.log  main;
+
+    sendfile           on;
+    tcp_nopush         on;
+    tcp_nodelay        on;
+    keepalive_timeout  {{ nginx_base_settings.keepalive_timeout | default(65) }};
+    client_max_body_size {{ nginx_base_settings.client_max_body_size | default('32m') }};
+    server_tokens      {{ nginx_base_settings.server_tokens | default('off') }};
+    server_names_hash_bucket_size 128;
+
+    gzip {{ nginx_base_settings.gzip | default('on') }};
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_types text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript;
+
+    include {{ nginx_container_conf_dir }}/*.conf;
+}
